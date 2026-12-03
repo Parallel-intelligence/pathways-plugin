@@ -783,7 +783,8 @@ var clientPaths = (folder) => [
 	new RegExp(`^${folder}/findings-v2/${NAME}\\.json$`),
 	new RegExp(`^${folder}/(?:minted-markets\\.json|docs-v2\\.json|batch-3-extract/docs\\.json)$`),
 	new RegExp(`^${folder}/catalogue/${ANY_DEPTH}${NAME}\\.json$`),
-	new RegExp(`^${folder}/text/${ANY_DEPTH}${NAME}\\.(?:txt|tsv)$`)
+	new RegExp(`^${folder}/text/${ANY_DEPTH}${NAME}\\.(?:txt|tsv)$`),
+	new RegExp(`^${folder}/fit/(?:v2/)?${NAME}\\.json$`)
 ];
 /**
 * The paths a version's working state may hold, for this client (the Worker's CLIENT_ID): its public files, the base
@@ -1991,7 +1992,7 @@ function readVersionNote(root, clientId) {
 	if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return null;
 	try {
 		const note = JSON.parse(readFileSync(file, "utf8"));
-		if (!VERSION.test(note.version) || !SHA256$2.test(note.workspace) || !isObject(note.files)) return null;
+		if (!VERSION.test(note.version) || !SHA256$2.test(note.workspace) || !isObject$1(note.files)) return null;
 		const files = Object.entries(note.files).filter(([path, sha256]) => typeof sha256 === "string" && SHA256$2.test(sha256) && workspacePathProblem(path, clientId) === null);
 		return {
 			...note,
@@ -2001,11 +2002,11 @@ function readVersionNote(root, clientId) {
 		return null;
 	}
 }
-var isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+var isObject$1 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 function jsonObject(bytes) {
 	try {
 		const value = JSON.parse(bytes.toString("utf8"));
-		return isObject(value) ? value : null;
+		return isObject$1(value) ? value : null;
 	} catch {
 		return null;
 	}
@@ -2108,7 +2109,7 @@ var AT_ONCE$1 = 4;
 var MANIFEST = ".pathways-library.json";
 var ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$/;
 var SCHEMA = "library/1";
-var TYPES$1 = {
+var TYPES$2 = {
 	".pdf": "application/pdf",
 	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -2235,7 +2236,7 @@ function planLibrary(root, client, licensed) {
 		documents.push({
 			...rest,
 			filename: path.basename(entry.file),
-			contentType: TYPES$1[path.extname(entry.file).toLowerCase()],
+			contentType: TYPES$2[path.extname(entry.file).toLowerCase()],
 			sha256,
 			bytes,
 			newId: documentId(sha256, entry.confidentiality),
@@ -2255,7 +2256,7 @@ function planLibrary(root, client, licensed) {
 		const source = meta[doc.id]?.source;
 		const original = typeof source === "string" && inside(path.join(root, source)) ? rel(path.join(root, source)) : null;
 		count(`${confidentiality} documents`);
-		if (original && TYPES$1[path.extname(original).toLowerCase()]) add({
+		if (original && TYPES$2[path.extname(original).toLowerCase()]) add({
 			oldId: doc.id,
 			side: "public",
 			confidentiality,
@@ -2305,7 +2306,7 @@ function planLibrary(root, client, licensed) {
 			const text = textFile ? rel(textFile) : null;
 			const chartsFile = path.join(clientDir, "charts", `${doc.id}.json`);
 			const charts = inside(chartsFile) ? rel(chartsFile) : null;
-			if (original && TYPES$1[path.extname(original).toLowerCase()]) {
+			if (original && TYPES$2[path.extname(original).toLowerCase()]) {
 				used.add(original);
 				add({
 					oldId: doc.id,
@@ -2332,7 +2333,7 @@ function planLibrary(root, client, licensed) {
 		}
 		for (const file of byName.values()) {
 			if (used.has(file)) continue;
-			if (!TYPES$1[path.extname(file).toLowerCase()]) {
+			if (!TYPES$2[path.extname(file).toLowerCase()]) {
 				count("unused originals of a type not accepted");
 				continue;
 			}
@@ -3450,6 +3451,181 @@ function specProblems(spec) {
 	return out;
 }
 //#endregion
+//#region ../../packages/fit/src/tier.mjs
+var TYPES$1 = [
+	"worn",
+	"kit",
+	"take-part",
+	"digital",
+	"self-care",
+	"consumable",
+	"clinical",
+	"property",
+	"other"
+];
+var BUYERS = [
+	"consumer",
+	"employer",
+	"organisation",
+	"mixed"
+];
+var ADJACENT = /* @__PURE__ */ new Set([
+	"worn",
+	"kit",
+	"digital",
+	"self-care"
+]);
+var PAID_FOR = /* @__PURE__ */ new Set(["employer", "organisation"]);
+/** A key's own value only: a name such as "constructor" never reads one from Object.prototype. */
+var own$1 = (object, key) => object && Object.hasOwn(object, key) ? object[key] : void 0;
+/** At least half of the market's sports contain a word the brand serves; a market with no sports always passes. */
+function sportServed(brand, tag) {
+	if (!tag.sports.length) return true;
+	return tag.sports.filter((sport) => brand.served.some((word) => sport.toLowerCase().includes(word.toLowerCase()))).length / tag.sports.length >= .5;
+}
+/** 1 (what the brand itself makes) to 4; a market an employer or organisation pays for sits one tier further out. */
+function tier(brand, tag) {
+	const served = sportServed(brand, tag);
+	let t = 4;
+	if (brand.makes.includes(tag.type)) t = served ? 1 : 2;
+	else if (tag.type === "take-part") t = served ? 2 : 3;
+	else if (ADJACENT.has(tag.type)) t = 3;
+	return PAID_FOR.has(tag.buyer) ? Math.min(4, t + 1) : t;
+}
+/** The mean of the sliders that apply to the market. */
+function sliderValue(sliders, tag) {
+	return tag.sliders.reduce((sum, key) => sum + own$1(sliders, key), 0) / tag.sliders.length;
+}
+/** The kinds of market a person should look at. */
+function reviewFlags(brand, tag) {
+	return [
+		tag.type === "self-care" && "self-care",
+		!sportServed(brand, tag) && "sport not served",
+		PAID_FOR.has(tag.buyer) && "employer or organisation bought"
+	].filter(Boolean);
+}
+function band(rating, bands) {
+	return rating >= bands.great ? "Great fit" : rating >= bands.risky ? "Risky" : "Bad fit";
+}
+/** One market's rating and the parts it came from. A cap lowers the rating, never raises it; a manual rating wins. */
+function rate(model, tag, { sliders = model.brand.sliders, manual = null } = {}) {
+	const { rule, brand } = model;
+	const t = tier(brand, tag);
+	const slider = sliderValue(sliders, tag);
+	const auto = Math.round((1 + 4 * (rule.weights.tier * rule.tierBase[t] + rule.weights.slider * slider)) * 1e9) / 1e9;
+	const flags = reviewFlags(brand, tag);
+	const capped = flags.reduce((r, flag) => Math.min(r, own$1(model.caps, flag) ?? r), auto);
+	const rating = manual ?? capped;
+	return {
+		tier: t,
+		slider,
+		auto,
+		rating,
+		flags,
+		band: band(rating, rule.bands)
+	};
+}
+/** Rank agreement (Spearman, tied ranks averaged), or null when either side has no spread. */
+function spearman(a, b) {
+	const ranks = (x) => {
+		const order = x.map((_, i) => i).sort((i, j) => x[i] - x[j]);
+		const r = new Array(x.length);
+		for (let i = 0; i < order.length;) {
+			let j = i;
+			while (j + 1 < order.length && x[order[j + 1]] === x[order[i]]) j++;
+			for (let k = i; k <= j; k++) r[order[k]] = (i + j) / 2 + 1;
+			i = j + 1;
+		}
+		return r;
+	};
+	const [ra, rb] = [ranks(a), ranks(b)];
+	const mean = (x) => x.reduce((s, v) => s + v, 0) / x.length;
+	const [ma, mb] = [mean(ra), mean(rb)];
+	const sum = (f) => ra.reduce((s, _, i) => s + f(i), 0);
+	const spread = Math.sqrt(sum((i) => (ra[i] - ma) ** 2) * sum((i) => (rb[i] - mb) ** 2));
+	return spread > 0 ? sum((i) => (ra[i] - ma) * (rb[i] - mb)) / spread : null;
+}
+/** How a set of ratings agrees with a person's: by rank, and how many are within a point. `value(slug)` may be null. */
+function agreement(ratings, value) {
+	const pairs = Object.entries(ratings).map(([slug, r]) => [value(slug), r]).filter(([v]) => v != null);
+	return {
+		n: pairs.length,
+		rank: pairs.length > 1 ? spearman(pairs.map(([v]) => v), pairs.map(([, r]) => r)) : null,
+		within: pairs.filter(([v, r]) => Math.abs(v - r) <= 1 + 1e-9).length
+	};
+}
+var isObject = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
+var isNumber = (x, min, max) => typeof x === "number" && Number.isFinite(x) && x >= min && x <= max;
+var isWords = (x) => Array.isArray(x) && x.every((w) => typeof w === "string" && w.trim());
+var FLAGS = [
+	"self-care",
+	"sport not served",
+	"employer or organisation bought"
+];
+function modelShape(model) {
+	if (!isObject(model) || !isObject(model.rule) || !isObject(model.brand)) return ["model.json needs a rule and a brand"];
+	const { rule, brand } = model;
+	const out = [];
+	if (!isObject(rule.tierBase) || ![
+		1,
+		2,
+		3,
+		4
+	].every((t) => isNumber(rule.tierBase[t], 0, 1))) out.push("the rule needs a base for each of the 4 tiers");
+	if (!isNumber(rule.weights?.tier, 0, 1) || !isNumber(rule.weights?.slider, 0, 1) || Math.abs(rule.weights.tier + rule.weights.slider - 1) > 1e-9) out.push("the rule's weights have to add up to 1");
+	if (!isNumber(rule.bands?.risky, 1, 5) || !isNumber(rule.bands?.great, 1, 5) || !(rule.bands.great > rule.bands.risky)) out.push("Great has to start above Risky");
+	if (!isWords(brand.makes) || !brand.makes.every((t) => TYPES$1.includes(t))) out.push("what the brand makes has to be market types");
+	if (!isWords(brand.served)) out.push("the activities the brand serves have to be words");
+	if (!isObject(brand.sliders) || !Object.keys(brand.sliders).length || !Object.values(brand.sliders).every((v) => isNumber(v, 0, 1))) out.push("the brand's sliders have to be from 0 to 1");
+	const grouped = Array.isArray(model.sliderGroups) && model.sliderGroups.every((g) => isObject(g) && typeof g.title === "string" && Array.isArray(g.sliders) && g.sliders.every((s) => isObject(s) && typeof s.key === "string" && typeof s.label === "string"));
+	const listed = grouped ? model.sliderGroups.flatMap((g) => g.sliders.map((s) => s.key)) : [];
+	if (!grouped || isObject(brand.sliders) && (listed.length !== Object.keys(brand.sliders).length || !listed.every((key) => Object.hasOwn(brand.sliders, key)) || new Set(listed).size !== listed.length)) out.push("the slider groups have to list each slider once");
+	if (model.caps !== void 0 && (!isObject(model.caps) || !Object.entries(model.caps).every(([flag, cap]) => FLAGS.includes(flag) && isNumber(cap, 1, 5)))) out.push("a cap has to be from 1 to 5, for a review flag");
+	const { baseline } = model;
+	if (baseline !== void 0 && (!isObject(baseline) || typeof baseline.label !== "string" || !isObject(baseline.placements) || !Object.values(baseline.placements).every((v) => v === null || isNumber(v, -1, 1)))) out.push("the version 1 baseline needs a label and placements from -1 to 1");
+	if (model.ratingsNote !== void 0 && typeof model.ratingsNote !== "string") out.push("the note on the ratings has to be text");
+	return out;
+}
+function tagsShape(tags, sliders) {
+	if (!Array.isArray(tags)) return ["tags.json has to be a list"];
+	const bad = tags.filter((t) => !isObject(t) || typeof t.slug !== "string" || !TYPES$1.includes(t.type) || !BUYERS.includes(t.buyer) || !isWords(t.sports) || !isWords(t.sliders) || !t.sliders.length || !t.sliders.every((key) => Object.hasOwn(sliders, key)) || ![
+		1,
+		2,
+		3
+	].includes(t.confidence) || t.note !== void 0 && typeof t.note !== "string");
+	if (bad.length) return [`${bad.length} market ${bad.length === 1 ? "tag isn't" : "tags aren't"} in the expected shape`];
+	return new Set(tags.map((t) => t.slug)).size === tags.length ? [] : ["a market is tagged twice"];
+}
+function ratersShape(raters, tags, sliders) {
+	if (!Array.isArray(raters) || !raters.length) return ["ratings.json needs at least one rater"];
+	const slugs = new Set(tags.map((t) => t.slug));
+	return raters.every((r) => isObject(r) && typeof r.label === "string" && isObject(r.sliders) && Object.keys(sliders).every((key) => isNumber(own$1(r.sliders, key), 0, 1)) && isObject(r.ratings) && Object.entries(r.ratings).every(([slug, v]) => slugs.has(slug) && isNumber(v, 1, 5)) && isObject(r.reference) && [r.reference.rank, r.reference.tierRank].every((v) => isNumber(v, -1, 1)) && Number.isInteger(r.reference.within)) ? [] : ["a rater's sliders, ratings or reference figures aren't in the expected shape"];
+}
+var close = (x, reference) => x !== null && Math.abs(x - reference) <= .0055;
+/**
+* Why these inputs can't be used, or nothing: their shape, then the reference figures that came with them, which the
+* engine has to reproduce to two decimals (each rater's ratings against the rule with that rater's own sliders).
+*/
+function tierProblems(model, tags, raters, motivations = {}) {
+	const shape = modelShape(model);
+	if (shape.length) return shape;
+	const listed = tagsShape(tags, model.brand.sliders);
+	if (listed.length) return listed;
+	if (!isObject(motivations) || !Object.values(motivations).every((m) => isObject(m) && isWords(m.motivations))) return ["motivations.json has to list each market's motivations"];
+	const rated = ratersShape(raters, tags, model.brand.sliders);
+	if (rated.length) return rated;
+	const bySlug = new Map(tags.map((t) => [t.slug, t]));
+	const plain = {
+		...model,
+		caps: {}
+	};
+	return raters.flatMap((r, i) => {
+		const full = agreement(r.ratings, (slug) => rate(plain, bySlug.get(slug), { sliders: r.sliders }).rating);
+		const alone = agreement(r.ratings, (slug) => -tier(model.brand, bySlug.get(slug)));
+		return close(full.rank, r.reference.rank) && close(alone.rank, r.reference.tierRank) && full.within === r.reference.within ? [] : [`it doesn't reproduce the reference figures of rater ${i + 1}`];
+	});
+}
+//#endregion
 //#region ../../packages/fit/src/evidence.mjs
 var CLIENT = /^[a-z0-9][a-z0-9-]{0,39}$/;
 var readJson$2 = (file) => JSON.parse(readFileSync(file, "utf8"));
@@ -3535,6 +3711,26 @@ function readLeaders(workspace, client) {
 	const file = join(fitFolder(workspace, client), "leaders.json");
 	if (!existsSync(file)) return {};
 	return Object.fromEntries(readJson$2(file).map((x) => [x.market, x]));
+}
+/** Version 2's inputs, refused unless they reproduce their reference figures; null when the folder has none. */
+function readTier(workspace, client) {
+	const dir = join(fitFolder(workspace, client), "v2");
+	if (!existsSync(join(dir, "model.json"))) return null;
+	const [model, tags, raters] = [
+		"model.json",
+		"tags.json",
+		"ratings.json"
+	].map((name) => readJson$2(join(dir, name)));
+	const file = join(dir, "motivations.json");
+	const motivations = existsSync(file) ? readJson$2(file) : {};
+	const bad = tierProblems(model, tags, raters, motivations);
+	if (bad.length) throw new Error(`client/${client}/fit/v2 can't be used: ${bad.join("; ")}`);
+	return {
+		model,
+		tags,
+		raters,
+		motivations
+	};
 }
 //#endregion
 //#region ../../packages/fit/src/params.mjs
@@ -3706,6 +3902,32 @@ var entry = (r) => ({
 /** Edits on screen not accepted yet (packages/curation openCount): Validate accepts them, and Publish waits. */
 function openDecisions(root) {
 	return openCount(loadLandscape(root, clientId() ?? "").entries);
+}
+/**
+* The person's own edits not validated yet, newest first, as the Changes menu lists them: read from the working folder,
+* so they survive a restart. The records one edit made share its label and were written a millisecond apart
+* (recordsFor); an edit already undone, and the withdraw that undid it, count as none (as openCount has it).
+*/
+function ownOpenEdits(root, by) {
+	const { entries } = loadLandscape(root, clientId() ?? "");
+	const set = personalSet(by, entries);
+	if (!openSets(entries).includes(set)) return [];
+	const open = pending(entries, set).map((each) => each.record);
+	const ids = new Set(open.map((r) => r.id));
+	const undone = new Set(open.filter((r) => r.op === "withdraw").map((r) => r.supersedes));
+	const live = open.filter((r) => !undone.has(r.id) && !(r.op === "withdraw" && ids.has(r.supersedes ?? ""))).sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || (a.id < b.id ? -1 : 1));
+	const edits = [];
+	let last = null;
+	for (const r of live) {
+		if (last && last.why === r.why && Date.parse(r.at) - Date.parse(last.at) <= 1) edits[edits.length - 1].ids.push(r.id);
+		else edits.push({
+			label: r.why,
+			ids: [r.id],
+			at: r.at
+		});
+		last = r;
+	}
+	return edits.reverse();
 }
 /** Every accept in the folder: a map is up to date once it was built with all of them (build-lock.ts). */
 function acceptIds(root) {
@@ -3915,6 +4137,20 @@ function decisionsHandler(landscapeDir, who, reviewer = who, client = async () =
 			"/workspace/decisions/undo",
 			"/workspace/decisions/accept"
 		].includes(route)) return next();
+		if (req.method === "GET" && route === "/workspace/decisions") {
+			if (!/^(127\.0\.0\.1|localhost):\d+$/.test(req.headers.host ?? "") || !LOOPBACK.has(req.socket.remoteAddress ?? "")) return json$3(res, 403, { error: "Forbidden" });
+			(async () => {
+				try {
+					const root = workingFolder();
+					const by = await who();
+					json$3(res, 200, { edits: root && by ? ownOpenEdits(root, by) : [] });
+				} catch (error) {
+					console.error(`[decisions] ${error.code ?? error.name}`);
+					json$3(res, 500, { error: "Your edits couldn't be read; see the server log." });
+				}
+			})();
+			return;
+		}
 		if (req.method !== "POST") return json$3(res, 405, { error: "Method not allowed" });
 		if (req.headers.origin !== `http://${req.headers.host}` || !(req.headers["content-type"] ?? "").startsWith("application/json")) return json$3(res, 403, { error: "Forbidden" });
 		(async () => {
@@ -4002,8 +4238,34 @@ function readFit(root, client) {
 		conflicts: fit.conflicts,
 		problems: fit.problems,
 		rows: readRows(root, client, curated),
-		leaders: readLeaders(root, client)
+		leaders: readLeaders(root, client),
+		v2: readV2(root, client)
 	};
+}
+/** Version 2 beside it. Its files missing or refused never take version 1 down with them. */
+function readV2(root, client) {
+	try {
+		const v2 = readTier(root, client);
+		if (!v2) return {
+			available: false,
+			reason: `The working folder has no version 2 for this client yet (client/${client}/fit/v2/).`
+		};
+		return {
+			available: true,
+			...v2
+		};
+	} catch (error) {
+		const message = error.message;
+		if (/fit\/v2 can't be used/.test(message)) return {
+			available: false,
+			reason: message
+		};
+		console.error(`[fit v2] ${error.code ?? error.name}`);
+		return {
+			available: false,
+			reason: "Version 2 couldn't be read; see the server log."
+		};
+	}
 }
 function fitHandler(beforeRead = async () => null) {
 	return (req, res, next) => {
@@ -4585,10 +4847,19 @@ function readWorkspace(root, rules = RULES) {
 		sectors,
 		details,
 		fetchedAt: index?.fetchedAt,
+		devSnapshot: devSnapshotOf(root),
 		openDecisions,
 		...saved(root),
 		...index ? analysisOf(root) : {}
 	};
+}
+/** The dev snapshot the folder is in step with (its .pathways-dev.json), so Fetch latest can ask before bringing staging over it. */
+function devSnapshotOf(root) {
+	try {
+		return readNote(root)?.snapshot;
+	} catch {
+		return "unreadable";
+	}
 }
 function send$1(res, status, body, type = "text/plain") {
 	res.statusCode = status;
@@ -7508,6 +7779,11 @@ async function pullDevCommand() {
 		const args = process.argv.slice(3).filter((arg) => arg !== "--all");
 		const all = process.argv.includes("--all");
 		const target = path.resolve(args[0] ?? workingFolderPath());
+		const running = (await port()).state;
+		if (target === workingFolderPath() && (running === "ours" || running === "older")) {
+			console.log("The tool is running on this folder: stop it first (pathways stop), then pull, then start it again.");
+			return 1;
+		}
 		let existing = target;
 		while (!existsSync(existing)) existing = path.dirname(existing);
 		assertOutsideGit(existing);
