@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { accessSync, closeSync, constants, copyFileSync, cpSync, createReadStream, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, copyFileSync, cpSync, createReadStream, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path, { join } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -745,8 +745,8 @@ var rulesHash = rules.hash;
 var rulesHandler = rules.handler;
 //#endregion
 //#region ../admin/src/checks.js
-var LAYER_FILE = /^(growth|presence|similarity)\.json$/;
-var VERSION_FILE$1 = /^(bundle\.json|docs\.json|growth\.json|presence\.json|similarity\.json|evidence\/[a-z0-9][a-z0-9-]{0,79}\.json|covers\/[a-z0-9][a-z0-9-]{0,79}\.jpg)$/;
+var LAYER_FILE = /^(fit|growth|presence|similarity)\.json$/;
+var VERSION_FILE$1 = /^(bundle\.json|docs\.json|fit\.json|growth\.json|presence\.json|similarity\.json|evidence\/[a-z0-9][a-z0-9-]{0,79}\.json|covers\/[a-z0-9][a-z0-9-]{0,79}\.jpg)$/;
 var DEV_FOLDERS$1 = [
 	"landscape",
 	"sources",
@@ -775,7 +775,7 @@ var PUBLIC_PATHS = [
 	new RegExp(`^landscape/sources/growth-\\d{4}-\\d{2}-\\d{2}/${NAME}\\.(?:csv|json)$`)
 ];
 var mapPaths = (folder) => [
-	new RegExp(`^${folder}/(?:bundle|docs|growth|presence|similarity|built-through)\\.json$`),
+	new RegExp(`^${folder}/(?:bundle|docs|fit|growth|presence|similarity|built-through)\\.json$`),
 	new RegExp(`^${folder}/(?:evidence|doc-summaries)/${NAME}\\.json$`),
 	new RegExp(`^${folder}/covers/${NAME}\\.jpg$`)
 ];
@@ -863,7 +863,76 @@ var SIMILARITY_LAYER = record$1({
 	sharedDocs: MATRIX
 }, ["pull", "sharedDocs"]);
 var BASE_OR_CLIENT = /^(base|client)$/;
+var CODE$1 = {
+	kind: "string",
+	pattern: /^[A-Z]$/
+};
+var FORM = {
+	kind: "string",
+	pattern: /^(worn|kit|take-part|digital|self-care|consumable|clinical|property|other)$/
+};
+var FORM_FIT = record$1({
+	tier: COUNT,
+	band: {
+		kind: "string",
+		pattern: /^(great|risky|bad)$/
+	}
+});
+var SHORT = {
+	kind: "string",
+	max: 120
+};
+var LONG = {
+	kind: "string",
+	max: 1e3
+};
 var LAYERS$1 = {
+	"fit.json": record$1({
+		motivations: list$1(record$1({
+			code: CODE$1,
+			name: SHORT,
+			meaning: LONG,
+			rating: maybe(NUMBER),
+			why: LONG,
+			word: SHORT
+		})),
+		profile: list$1(record$1({
+			axis: SHORT,
+			value: NUMBER
+		})),
+		forms: bySlug(record$1({
+			c: FORM_FIT,
+			o: FORM_FIT
+		}), FORM.pattern),
+		markets: bySlug(record$1({
+			band: {
+				kind: "string",
+				pattern: /^(great|risky|bad|na)$/
+			},
+			tier: COUNT,
+			rating: NUMBER,
+			form: FORM,
+			payer: {
+				kind: "string",
+				pattern: /^[com]$/
+			},
+			primary: maybe(CODE$1),
+			secondary: list$1(CODE$1)
+		})),
+		examples: list$1(record$1({
+			name: SHORT,
+			market: SLUG$1,
+			form: FORM,
+			payer: {
+				kind: "string",
+				pattern: /^[co]$/
+			},
+			built: {
+				kind: "string",
+				pattern: /^([A-Z]|same)$/
+			}
+		}))
+	}),
 	"presence.json": record$1({
 		groups: list$1(record$1({
 			key: SLUG$1,
@@ -944,6 +1013,7 @@ function shapeProblem(value, shape, path) {
 		case "string":
 			if (typeof value !== "string") return `${path} isn't text`;
 			if (shape.pattern && !shape.pattern.test(value)) return `${path} isn't one of the allowed values`;
+			if (shape.max && value.length > shape.max) return `${path} is longer than ${shape.max} characters`;
 			return shape.words && isInternalField(value) ? `${path} holds a word map data never carries` : null;
 		case "number": return typeof value === "number" && Number.isFinite(value) ? null : `${path} isn't a number`;
 		case "count": return Number.isInteger(value) && value >= 0 ? null : `${path} isn't a count`;
@@ -981,13 +1051,27 @@ function shapeProblem(value, shape, path) {
 		default: throw new Error(`unknown shape ${shape.kind}`);
 	}
 }
-/** Why a map layer (growth.json, presence.json or similarity.json) isn't the shape the map reads, or null. */
+/** Why a map layer (fit.json, growth.json, presence.json or similarity.json) isn't the shape the map reads, or null. */
 function layerProblem(path, value) {
 	const shape = LAYERS$1[path];
 	if (!shape) return `${path} isn't a map layer`;
 	const name = path.replace(/\.json$/, "");
 	const found = shapeProblem(value, shape, name);
 	if (found) return found;
+	if (path === "fit.json") {
+		const codes = /* @__PURE__ */ new Set();
+		for (const [i, m] of value.motivations.entries()) {
+			if (codes.has(m.code)) return `${name}.motivations.${i}.code repeats another motivation's`;
+			codes.add(m.code);
+			if (m.rating !== null && (m.rating < -2 || m.rating > 2 || !Number.isInteger(m.rating * 2))) return `${name}.motivations.${i}.rating isn't from -2 to 2 in halves`;
+		}
+		if (value.profile.some((p) => p.value < -1 || p.value > 1)) return `${name}.profile has a value outside -1 to 1`;
+		for (const [slug, m] of Object.entries(value.markets)) if (m.primary !== null && !codes.has(m.primary) || m.secondary.some((c) => !codes.has(c))) return `${name}.markets.${slug} names a motivation the layer doesn't declare`;
+		for (const [i, e] of value.examples.entries()) {
+			if (!Object.hasOwn(value.markets, e.market)) return `${name}.examples.${i}.market isn't one of the layer's markets`;
+			if (e.built !== "same" && !codes.has(e.built)) return `${name}.examples.${i}.built names a motivation the layer doesn't declare`;
+		}
+	}
 	if (path === "presence.json") {
 		const groups = new Set(value.groups.map((group) => group.key));
 		for (const [hill, { types }] of Object.entries(value.hills)) if (Object.keys(types).some((key) => !groups.has(key))) return `${name}.hills.${hill}.types names a group the layer doesn't declare`;
@@ -1992,7 +2076,7 @@ function readVersionNote(root, clientId) {
 	if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return null;
 	try {
 		const note = JSON.parse(readFileSync(file, "utf8"));
-		if (!VERSION.test(note.version) || !SHA256$2.test(note.workspace) || !isObject$1(note.files)) return null;
+		if (!VERSION.test(note.version) || !SHA256$2.test(note.workspace) || !isObject$2(note.files)) return null;
 		const files = Object.entries(note.files).filter(([path, sha256]) => typeof sha256 === "string" && SHA256$2.test(sha256) && workspacePathProblem(path, clientId) === null);
 		return {
 			...note,
@@ -2002,11 +2086,11 @@ function readVersionNote(root, clientId) {
 		return null;
 	}
 }
-var isObject$1 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+var isObject$2 = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 function jsonObject(bytes) {
 	try {
 		const value = JSON.parse(bytes.toString("utf8"));
-		return isObject$1(value) ? value : null;
+		return isObject$2(value) ? value : null;
 	} catch {
 		return null;
 	}
@@ -3554,7 +3638,7 @@ function agreement(ratings, value) {
 		within: pairs.filter(([v, r]) => Math.abs(v - r) <= 1 + 1e-9).length
 	};
 }
-var isObject = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
+var isObject$1 = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
 var isNumber = (x, min, max) => typeof x === "number" && Number.isFinite(x) && x >= min && x <= max;
 var isWords = (x) => Array.isArray(x) && x.every((w) => typeof w === "string" && w.trim());
 var FLAGS = [
@@ -3563,10 +3647,10 @@ var FLAGS = [
 	"employer or organisation bought"
 ];
 function modelShape(model) {
-	if (!isObject(model) || !isObject(model.rule) || !isObject(model.brand)) return ["model.json needs a rule and a brand"];
+	if (!isObject$1(model) || !isObject$1(model.rule) || !isObject$1(model.brand)) return ["model.json needs a rule and a brand"];
 	const { rule, brand } = model;
 	const out = [];
-	if (!isObject(rule.tierBase) || ![
+	if (!isObject$1(rule.tierBase) || ![
 		1,
 		2,
 		3,
@@ -3576,19 +3660,19 @@ function modelShape(model) {
 	if (!isNumber(rule.bands?.risky, 1, 5) || !isNumber(rule.bands?.great, 1, 5) || !(rule.bands.great > rule.bands.risky)) out.push("Great has to start above Risky");
 	if (!isWords(brand.makes) || !brand.makes.every((t) => TYPES$1.includes(t))) out.push("what the brand makes has to be market types");
 	if (!isWords(brand.served)) out.push("the activities the brand serves have to be words");
-	if (!isObject(brand.sliders) || !Object.keys(brand.sliders).length || !Object.values(brand.sliders).every((v) => isNumber(v, 0, 1))) out.push("the brand's sliders have to be from 0 to 1");
-	const grouped = Array.isArray(model.sliderGroups) && model.sliderGroups.every((g) => isObject(g) && typeof g.title === "string" && Array.isArray(g.sliders) && g.sliders.every((s) => isObject(s) && typeof s.key === "string" && typeof s.label === "string"));
+	if (!isObject$1(brand.sliders) || !Object.keys(brand.sliders).length || !Object.values(brand.sliders).every((v) => isNumber(v, 0, 1))) out.push("the brand's sliders have to be from 0 to 1");
+	const grouped = Array.isArray(model.sliderGroups) && model.sliderGroups.every((g) => isObject$1(g) && typeof g.title === "string" && Array.isArray(g.sliders) && g.sliders.every((s) => isObject$1(s) && typeof s.key === "string" && typeof s.label === "string"));
 	const listed = grouped ? model.sliderGroups.flatMap((g) => g.sliders.map((s) => s.key)) : [];
-	if (!grouped || isObject(brand.sliders) && (listed.length !== Object.keys(brand.sliders).length || !listed.every((key) => Object.hasOwn(brand.sliders, key)) || new Set(listed).size !== listed.length)) out.push("the slider groups have to list each slider once");
-	if (model.caps !== void 0 && (!isObject(model.caps) || !Object.entries(model.caps).every(([flag, cap]) => FLAGS.includes(flag) && isNumber(cap, 1, 5)))) out.push("a cap has to be from 1 to 5, for a review flag");
+	if (!grouped || isObject$1(brand.sliders) && (listed.length !== Object.keys(brand.sliders).length || !listed.every((key) => Object.hasOwn(brand.sliders, key)) || new Set(listed).size !== listed.length)) out.push("the slider groups have to list each slider once");
+	if (model.caps !== void 0 && (!isObject$1(model.caps) || !Object.entries(model.caps).every(([flag, cap]) => FLAGS.includes(flag) && isNumber(cap, 1, 5)))) out.push("a cap has to be from 1 to 5, for a review flag");
 	const { baseline } = model;
-	if (baseline !== void 0 && (!isObject(baseline) || typeof baseline.label !== "string" || !isObject(baseline.placements) || !Object.values(baseline.placements).every((v) => v === null || isNumber(v, -1, 1)))) out.push("the version 1 baseline needs a label and placements from -1 to 1");
+	if (baseline !== void 0 && (!isObject$1(baseline) || typeof baseline.label !== "string" || !isObject$1(baseline.placements) || !Object.values(baseline.placements).every((v) => v === null || isNumber(v, -1, 1)))) out.push("the version 1 baseline needs a label and placements from -1 to 1");
 	if (model.ratingsNote !== void 0 && typeof model.ratingsNote !== "string") out.push("the note on the ratings has to be text");
 	return out;
 }
 function tagsShape(tags, sliders) {
 	if (!Array.isArray(tags)) return ["tags.json has to be a list"];
-	const bad = tags.filter((t) => !isObject(t) || typeof t.slug !== "string" || !TYPES$1.includes(t.type) || !BUYERS.includes(t.buyer) || !isWords(t.sports) || !isWords(t.sliders) || !t.sliders.length || !t.sliders.every((key) => Object.hasOwn(sliders, key)) || ![
+	const bad = tags.filter((t) => !isObject$1(t) || typeof t.slug !== "string" || !TYPES$1.includes(t.type) || !BUYERS.includes(t.buyer) || !isWords(t.sports) || !isWords(t.sliders) || !t.sliders.length || !t.sliders.every((key) => Object.hasOwn(sliders, key)) || ![
 		1,
 		2,
 		3
@@ -3599,7 +3683,7 @@ function tagsShape(tags, sliders) {
 function ratersShape(raters, tags, sliders) {
 	if (!Array.isArray(raters) || !raters.length) return ["ratings.json needs at least one rater"];
 	const slugs = new Set(tags.map((t) => t.slug));
-	return raters.every((r) => isObject(r) && typeof r.label === "string" && isObject(r.sliders) && Object.keys(sliders).every((key) => isNumber(own$1(r.sliders, key), 0, 1)) && isObject(r.ratings) && Object.entries(r.ratings).every(([slug, v]) => slugs.has(slug) && isNumber(v, 1, 5)) && isObject(r.reference) && [r.reference.rank, r.reference.tierRank].every((v) => isNumber(v, -1, 1)) && Number.isInteger(r.reference.within)) ? [] : ["a rater's sliders, ratings or reference figures aren't in the expected shape"];
+	return raters.every((r) => isObject$1(r) && typeof r.label === "string" && isObject$1(r.sliders) && Object.keys(sliders).every((key) => isNumber(own$1(r.sliders, key), 0, 1)) && isObject$1(r.ratings) && Object.entries(r.ratings).every(([slug, v]) => slugs.has(slug) && isNumber(v, 1, 5)) && isObject$1(r.reference) && [r.reference.rank, r.reference.tierRank].every((v) => isNumber(v, -1, 1)) && Number.isInteger(r.reference.within)) ? [] : ["a rater's sliders, ratings or reference figures aren't in the expected shape"];
 }
 var close = (x, reference) => x !== null && Math.abs(x - reference) <= .0055;
 /**
@@ -3611,7 +3695,7 @@ function tierProblems(model, tags, raters, motivations = {}) {
 	if (shape.length) return shape;
 	const listed = tagsShape(tags, model.brand.sliders);
 	if (listed.length) return listed;
-	if (!isObject(motivations) || !Object.values(motivations).every((m) => isObject(m) && isWords(m.motivations))) return ["motivations.json has to list each market's motivations"];
+	if (!isObject$1(motivations) || !Object.values(motivations).every((m) => isObject$1(m) && isWords(m.motivations))) return ["motivations.json has to list each market's motivations"];
 	const rated = ratersShape(raters, tags, model.brand.sliders);
 	if (rated.length) return rated;
 	const bySlug = new Map(tags.map((t) => [t.slug, t]));
@@ -3624,6 +3708,112 @@ function tierProblems(model, tags, raters, motivations = {}) {
 		const alone = agreement(r.ratings, (slug) => -tier(model.brand, bySlug.get(slug)));
 		return close(full.rank, r.reference.rank) && close(alone.rank, r.reference.tierRank) && full.within === r.reference.within ? [] : [`it doesn't reproduce the reference figures of rater ${i + 1}`];
 	});
+}
+//#endregion
+//#region ../../packages/fit/src/shaping.mjs
+/** The band a tier gives a project's form (memo section 4): tiers 1 and 2 are Great, 3 Risky, 4 Bad. */
+var tierBand = (t) => t <= 2 ? "great" : t === 3 ? "risky" : "bad";
+/** The word shown for a rating instead of the number alone. */
+function ratingWord(r) {
+	if (r == null) return "not set";
+	return r >= 1 ? "natural" : r <= -1 ? "off" : r > 0 ? "leans natural" : r < 0 ? "leans off" : "neutral";
+}
+var isObject = (x) => x !== null && typeof x === "object" && !Array.isArray(x);
+var isText = (x) => typeof x === "string" && x.trim().length > 0;
+var CODE = /^[A-Z]$/;
+/** Why shaping.json can't be used, or nothing. */
+function shapingProblems(shaping, tags) {
+	if (!isObject(shaping)) return ["shaping.json has to be an object"];
+	const out = [];
+	const { motivations, markets, na, profile, examples } = shaping;
+	const codes = /* @__PURE__ */ new Set();
+	if (!Array.isArray(motivations) || !motivations.length) out.push("shaping.json needs the motivations, in hub order");
+	else for (const m of motivations) {
+		if (!(isObject(m) && CODE.test(m.code ?? "") && isText(m.name) && typeof m.meaning === "string" && (m.rating === null || typeof m.rating === "number" && m.rating >= -2 && m.rating <= 2 && Number.isInteger(m.rating * 2)) && typeof m.why === "string") || codes.has(m.code)) {
+			out.push("each motivation needs a one-letter code (once), a name, a meaning, a rating from -2 to 2 in halves (or null) and a why");
+			break;
+		}
+		codes.add(m.code);
+	}
+	const slugs = new Set((tags ?? []).map((t) => t.slug));
+	if (!isObject(markets) || !Object.entries(markets).every(([slug, m]) => slugs.has(slug) && isObject(m) && (m.primary === null || codes.has(m.primary)) && Array.isArray(m.secondary) && m.secondary.every((c) => codes.has(c) && c !== m.primary))) out.push("each market needs a known slug, a primary motivation (or null) and its other motivations (none the same as the primary)");
+	if (!Array.isArray(na) || !na.every((slug) => slugs.has(slug))) out.push("na has to list known markets");
+	if (!Array.isArray(profile) || !profile.every((p) => isObject(p) && isText(p.axis) && typeof p.value === "number" && p.value >= -1 && p.value <= 1)) out.push("the profile needs axes with values from -1 to 1");
+	if (!Array.isArray(examples) || !examples.every((e) => isObject(e) && isText(e.name) && isText(e.market) && TYPES$1.includes(e.form) && ["c", "o"].includes(e.payer) && (e.built === "same" || codes.has(e.built)))) out.push("each example needs a name, a market, a form, who pays (c or o) and what it's built for (a code or same)");
+	return out;
+}
+var PAYER = {
+	consumer: "c",
+	employer: "o",
+	organisation: "o",
+	mixed: "m"
+};
+var BAND = {
+	"Great fit": "great",
+	Risky: "risky",
+	"Bad fit": "bad"
+};
+/**
+* The map's fit layer (fit.json): what the Uniqueness step shows. Each market's band, tier and rating (version 2),
+* what wins it today and its motivations; the brand's ratings and profile; each form's tier and band for a project,
+* by who pays; and the example projects. `units`: the market slugs on the map (a market without a tag is left out).
+*/
+function fitLayer({ model, tags, shaping, units }) {
+	const bySlug = new Map(tags.map((t) => [t.slug, t]));
+	const na = new Set(shaping.na);
+	const markets = {};
+	for (const slug of units) {
+		const tag = bySlug.get(slug);
+		if (!tag) continue;
+		const rated = rate(model, tag);
+		const m = shaping.markets[slug] ?? {
+			primary: null,
+			secondary: []
+		};
+		markets[slug] = {
+			band: na.has(slug) ? "na" : BAND[rated.band],
+			tier: rated.tier,
+			rating: Math.round(rated.rating * 100) / 100,
+			form: tag.type,
+			payer: PAYER[tag.buyer],
+			primary: m.primary,
+			secondary: m.secondary
+		};
+	}
+	const forms = Object.fromEntries(TYPES$1.map((type) => [type, Object.fromEntries(["consumer", "organisation"].map((buyer) => {
+		const t = tier(model.brand, {
+			type,
+			buyer,
+			sports: []
+		});
+		return [PAYER[buyer], {
+			tier: t,
+			band: tierBand(t)
+		}];
+	}))]));
+	return {
+		motivations: shaping.motivations.map(({ code, name, meaning, rating, why }) => ({
+			code,
+			name,
+			meaning,
+			rating,
+			why,
+			word: ratingWord(rating)
+		})),
+		profile: shaping.profile.map(({ axis, value }) => ({
+			axis,
+			value
+		})),
+		forms,
+		markets,
+		examples: shaping.examples.filter((e) => e.market in markets).map(({ name, market, form, payer, built }) => ({
+			name,
+			market,
+			form,
+			payer,
+			built
+		}))
+	};
 }
 //#endregion
 //#region ../../packages/fit/src/evidence.mjs
@@ -3732,6 +3922,15 @@ function readTier(workspace, client) {
 		motivations
 	};
 }
+/** Market shaping's inputs (shaping.mjs), refused unless they fit version 2's tags; null when there are none. */
+function readShaping(workspace, client, tags) {
+	const file = join(fitFolder(workspace, client), "v2", "shaping.json");
+	if (!existsSync(file)) return null;
+	const shaping = readJson$2(file);
+	const bad = shapingProblems(shaping, tags);
+	if (bad.length) throw new Error(`client/${client}/fit/v2/shaping.json can't be used: ${bad.join("; ")}`);
+	return shaping;
+}
 //#endregion
 //#region ../../packages/fit/src/params.mjs
 /** The setting a fit record changes, as a key, and how to read and write it in the params. */
@@ -3836,6 +4035,32 @@ function bandProblems(bands) {
 	if (!(bands.leaning > 0)) out.push("Leaning has to start above zero");
 	if (!(bands.opposite < 0)) out.push("Opposite has to be below zero");
 	return out;
+}
+//#endregion
+//#region fit-layer.ts
+function writeFitLayer(root, client) {
+	if (!client) return;
+	const folder = mapFolder(root, client);
+	const file = path.join(folder, "fit.json");
+	const bundle = path.join(folder, "bundle.json");
+	const tier = readTier(root, client);
+	const shaping = tier && readShaping(root, client, tier.tags);
+	if (!tier || !shaping || !existsSync(bundle)) {
+		rmSync(file, { force: true });
+		return;
+	}
+	const layer = fitLayer({
+		model: tier.model,
+		tags: tier.tags,
+		shaping,
+		units: mapMarkets(JSON.parse(readFileSync(bundle, "utf8")))
+	});
+	writeFileSync(file, JSON.stringify(layer) + "\n", { mode: 384 });
+	chmodSync(file, 384);
+}
+/** The market slugs on a built map: bundle.json's markets, by industry. */
+function mapMarkets(bundle) {
+	return (bundle.subthemes && typeof bundle.subthemes === "object" ? Object.values(bundle.subthemes) : []).flatMap((markets) => (Array.isArray(markets) ? markets : []).map((m) => m?.slug).filter((slug) => typeof slug === "string"));
 }
 //#endregion
 //#region decisions.ts
@@ -4108,7 +4333,7 @@ function rebuild(landscapeDir, root, client) {
 		if (error) reject(new BuildFailed(`The map's ${name} step failed: see ${where} in the working folder.`));
 		else resolve();
 	}));
-	return step("map").then(() => step("layers")).then(() => markBuilt(root, inputs));
+	return step("map").then(() => step("layers")).then(() => writeFitLayer(root, client)).then(() => markBuilt(root, inputs));
 }
 var BuildFailed = class extends Error {};
 /**
@@ -5237,6 +5462,7 @@ var rows = (value) => Array.isArray(value) ? value.filter(isRow) : [];
 var COVER = /^covers\/[a-z0-9][a-z0-9-]{0,79}\.jpg$/;
 var EVIDENCE_NAME = /^[a-z0-9][a-z0-9-]{0,79}\.json$/;
 var LAYERS = [
+	"fit.json",
 	"growth.json",
 	"presence.json",
 	"similarity.json"
@@ -6196,7 +6422,7 @@ function cloudflareHandler(busy = () => null) {
 }
 //#endregion
 //#region standalone/publish.ts
-var VERSION_FILE = /^(bundle\.json|docs\.json|growth\.json|presence\.json|similarity\.json|evidence\/[a-z0-9][a-z0-9-]{0,79}\.json|covers\/[a-z0-9][a-z0-9-]{0,79}\.jpg)$/;
+var VERSION_FILE = /^(bundle\.json|docs\.json|fit\.json|growth\.json|presence\.json|similarity\.json|evidence\/[a-z0-9][a-z0-9-]{0,79}\.json|covers\/[a-z0-9][a-z0-9-]{0,79}\.jpg)$/;
 var MAX_BODY = 65536;
 var hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 var job$1 = {
@@ -6494,7 +6720,8 @@ var DATA = {
 	"/map/data/docs": "docs.json",
 	"/map/data/similarity": "similarity.json",
 	"/map/data/presence": "presence.json",
-	"/map/data/growth": "growth.json"
+	"/map/data/growth": "growth.json",
+	"/map/data/fit": "fit.json"
 };
 var SLUG = /^[a-z0-9][a-z0-9-]{0,79}$/;
 /**
@@ -6946,6 +7173,7 @@ async function analyse(landscapeDir, everything) {
 		};
 		for (const step of ["map", "layers"]) await runStep(step, base, `${step} (base map)`);
 	}
+	writeFitLayer(root, client);
 	markBuilt(root, inputs);
 	if (plan.read.length) writeReadWith(root, reading, structure);
 	for (const kept of [path.join(evidence, "runs", "previous"), ...client ? [path.join(root, "client", client, "runs", "previous")] : []]) rmSync(kept, {
