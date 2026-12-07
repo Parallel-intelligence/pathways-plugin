@@ -172,7 +172,7 @@
   const UPDATED = "The map has been updated. Reload the page to see the latest version.";
   /** A message over the map with a Reload button: never a status code or an address. */
   function showMessage(text){ const b=document.createElement("button"); b.type="button"; b.className="msg-reload"; b.textContent="Reload"; b.addEventListener("click",()=>location.reload()); msg.replaceChildren(text, b); msg.hidden=false; }
-  const VERDICT_LABEL = {leader:"Leader", "leader-potential":"Leader potential", whitespace:"Whitespace", conditional:"Conditional", "follower-risk":"Follower risk", avoid:"Avoid", unscored:"Unscored"};
+  const VERDICT_LABEL = {leader:"Leader", "leader-potential":"Leader potential", whitespace:"Whitespace", conditional:"Conditional", "follower-risk":"Follower risk", avoid:"Avoid", unscored:"Unscored", great:"Great fit", risky:"Risky", bad:"Bad fit", na:"N/A"};
   const verdictColor = k => `var(--v-${Object.hasOwn(VERDICT_LABEL, k) ? k : "unscored"})`;   // known verdicts only: bundle values never reach CSS as written
 
   /** The landscape at a level ("themes" or "subthemes"), with this browser's curation edits applied. */
@@ -334,10 +334,10 @@
     if(!el || !structureData) return;
     const title=document.getElementById("legendTitle"), dna=document.getElementById("brandDna");
     if(step==="uniqueness"){
-      title.textContent="Uniqueness · verdict per industry";
+      title.textContent = FIT ? "Uniqueness · fit per market" : "Uniqueness · verdict per industry";
       el.innerHTML="";
       const tally={}; for(const t of paneA.world.items) tally[t.verdict]=(tally[t.verdict]||0)+1;
-      for(const k of Object.keys(VERDICT_LABEL)){
+      for(const k of FIT ? ["great","risky","bad","na"] : Object.keys(VERDICT_LABEL).filter(k=>!["great","risky","bad","na"].includes(k))){
         const li=document.createElement("li");
         const sw=document.createElement("span"); sw.className="swatch"; sw.style.background=`var(--v-${k})`;
         const lab=document.createElement("span"); lab.textContent=VERDICT_LABEL[k];
@@ -345,7 +345,7 @@
         li.append(sw,lab,cnt); el.appendChild(li);
       }
       const b=verdictData && verdictData.brands[subset];
-      dna.hidden=false;
+      dna.hidden=!!FIT;
       dna.textContent = b ? `${b.title} · Brand DNA — ${b.dna.length ? b.dna.map(d=>`${d.grid}: ${d.x.pole} / ${d.y.pole}`).join(" · ") : "not positioned yet"}. Owned axis: ${b.ownedAxis ? b.ownedAxis.replace("-"," ") : "unknown"}. Verdicts come from each industry's incumbent.` : "";
       return;
     }
@@ -455,7 +455,7 @@
       t.brandDocs = Number(brand.docs)||0;
       t.brandStates = {...(brand.states||{}), perceived:Number(brand.perceived)||0};   // perceived is counted apart from states
       t.plays = own.plays || [];
-      t.shrinkR = pack ? 1-scaled(presence) : 0;
+      t.shrinkR = pack && !pack.flat ? 1-scaled(presence) : 0;   // the fit pack (flat) leaves the landscape as it is
       t.presence = presence;
       t.mentionCount = Number(brand.mentionCount)||0;
       t.strength = brand.strength || "none";
@@ -520,7 +520,7 @@
       const url="data/bundle";   // always this server's own data (no URL override)
       const r=await fetch(url,{cache:"no-store"}); if(!r.ok){ const e=new Error(r.status+" "+url); e.status=r.status; throw e; }
       const data=await r.json();
-      [SIM] = await Promise.all([loadSimilarity(data), loadGrowth()]);   // relatedness and places (null keeps the old layout); growth
+      [SIM] = await Promise.all([loadSimilarity(data), loadGrowth(), loadFit()]);   // relatedness and places (null keeps the old layout); growth
       bootBundle=data;
       readBundle(data);
       // Presence (the brand step) shows faded and can't be opened until a version carries brands; Uniqueness stays
@@ -534,6 +534,7 @@
         else t.setAttribute("aria-label", `${t.textContent.trim()}: brand positions appear here once they're published`);
       }
       if(!brandsReady && step!=="landscape") setStep("landscape");
+      syncFitTab();
       // brands: tabs and presence packs from the brand data
       brandPresence = { brands: Object.fromEntries(data.brands.map(b=>[b.entityId, {entityId:b.entityId, themes:b.themes}])) };
       verdictData = { brands: Object.fromEntries(data.brands.map(b=>[b.entityId, {title:b.title, dna:b.dna, ownedAxis:b.ownedAxis,
@@ -1151,7 +1152,8 @@
     const W=canvas.clientWidth, visible = W>640 && panelOpen ? W-PANEL_W : W;
     return tab==="split" ? visible/2 : visible;
   };
-  const posOf=(p,t)=> p.mode==="2d" ? [t.bx??t.x, t.bz??t.z] : [t.x, t.z];
+  // the bubbles pane draws a market at its fit place while a Uniqueness layout holds it there (stepFit)
+  const posOf=(p,t)=> p.mode==="2d" ? (p===paneB && t.fx!=null ? [t.fx, t.fz] : [t.bx??t.x, t.bz??t.z]) : [t.x, t.z];
   const pxPerUnit=p=> p.rect[3]*p.cam.zoom/12.4;           // ortho: px per world unit
   function project(p,world){                                // world → pane-local px
     const c=transform(p.projView,world);
@@ -1495,6 +1497,9 @@
       g.append(outer,inner); bubblesEl.appendChild(g);
       bubbleNodes.push({t,g,outer,inner});
     }
+    // a new world on the bubbles pane takes the fit layout shown
+    if(FIT && fitLayout!=="landscape"){ fitPlace=fitPlaces(fitLayout); fitMoving=true; }
+    if(FIT) markFitForms();
   }
 
   // ---------- evidence: the verbatim passages behind the selected theme, a document at a time ----------
@@ -1990,7 +1995,7 @@
   }
   /** Leave the library or a document page (the panel shows the selection again, if any). */
   function closeLibrary(){
-    panel.classList.remove("library","document");
+    panel.classList.remove("library","document","project");
     for(const p of panes) p.docLit=null;
     document.getElementById("btnLibrary").setAttribute("aria-pressed","false");
   }
@@ -1998,7 +2003,7 @@
     const ppu=pxPerUnit(p);
     for(const B of bubbleNodes){
       const t=B.t, [bx,bz]=posOf(p,t), [sx,sy]=project(p,[bx,0,bz]);
-      const r=bubbleR(t)*ppu*bubbleGrowAt(p,sx), k=bubblePresenceScale(t);
+      const r=t.fx!=null ? t.fr*ppu : bubbleR(t)*ppu*bubbleGrowAt(p,sx), k=t.fx!=null ? 1 : bubblePresenceScale(t);
       // circle colour = GWI sector (size already carries the volume); step 3 overrides with the verdict in CSS
       const col=sectorColor(t);
       B.outer.setAttribute("cx",sx.toFixed(1)); B.outer.setAttribute("cy",sy.toFixed(1));
@@ -2163,6 +2168,10 @@
   }
   /** Click a peak: select it, or clear the selection when it is what's selected on that pane. */
   function clickItem(p,t){
+    if(p===paneB && fitShown() && fitLayout==="projects" && proj){
+      if(fitOf(t) && fitOf(t).band!=="na"){ proj.market=t.slug; proj.example=-1; }
+      openProject(); renderProject(); return;
+    }
     const s=sel && inPane(p,sel);
     select(s && s.item===t && !s.parent ? null : t);
   }
@@ -2179,7 +2188,7 @@
     if(!t){ evidenceFor=null; return; }
     renderPanel(t);
     panel.scrollTo({top:0, behavior:reduceMotion?"auto":"smooth"});   // every selection starts at the top of its panel
-    if(frame) for(const p of visiblePanes()){ const items=framingFor(p); if(items) focusOn(p, items); }
+    if(frame) for(const p of visiblePanes()){ if(fitLocked(p)) continue; const items=framingFor(p); if(items) focusOn(p, items); }
   }
   function renderPanel(t){
     pType.innerHTML="";
@@ -2207,8 +2216,10 @@
     loadEvidence(t.isSubTheme ? t.parentSlug : t.slug, t.isSubTheme ? t.subKey : null);   // a topic opens within its theme
 
     const pPlays=document.getElementById("pPlays");
-    pPlays.innerHTML=""; pPlays.hidden = step!=="uniqueness";
-    if(step==="uniqueness"){
+    pPlays.innerHTML=""; pPlays.hidden = step!=="uniqueness" || !!FIT;
+    panel.classList.toggle("fit", step==="uniqueness" && !!FIT);   // Uniqueness: the fit, without the documents (index.html)
+    if(step==="uniqueness" && FIT) fitFigures(t);
+    else if(step==="uniqueness"){
       if(!t.plays.length){
         const li=document.createElement("li"); li.className="why";
         li.textContent = t.emergent ? "Emergent industry — outside the base map, so there is no incumbent read." : "Unscored — no incumbent and owned axis have been set for this industry yet.";
@@ -2402,6 +2413,7 @@
   const paneAt=x=>visiblePanes().find(p=>x>=p.rect[0] && x<p.rect[0]+p.rect[2]) || visiblePanes()[0];
   let drag=null;
   canvas.addEventListener("pointerdown",e=>{
+    if(fitLocked(paneAt(e.clientX))) return;
     canvas.setPointerCapture(e.pointerId);
     canvas.classList.add("dragging");
     // left-drag orbits and tilts; right-drag, middle-drag or shift-drag pans
@@ -2439,6 +2451,7 @@
   addEventListener("wheel",e=>{
     if(e.target.closest?.(".panel,.dock-body")) return;
     e.preventDefault();
+    if(fitLocked(paneAt(e.clientX))) return;
     const c=paneAt(e.clientX).cam;
     c.zoomTarget=null;
     c.zoom=Math.min(MAX_ZOOM,Math.max(0.45, c.zoom*(1 - e.deltaY*0.0012)));
@@ -2491,6 +2504,7 @@
   // map-style zoom and bearing, applied to every visible pane (the wheel zooms the pane under the cursor)
   function zoomBy(f){
     for(const p of visiblePanes()){
+      if(fitLocked(p)) continue;
       const c=p.cam;
       c.zoomTarget=Math.min(MAX_ZOOM,Math.max(0.45,(c.zoomTarget??c.zoom)*f));
     }
@@ -2498,6 +2512,7 @@
   function faceNorth(){                          // the shortest turn back to the default bearing
     spin=false; setPressed(btnSpin,false);
     for(const p of visiblePanes()){
+      if(fitLocked(p)) continue;
       const c=p.cam, d=c.theta-DEFAULT_THETA;
       c.thetaTarget=c.theta-(d-2*Math.PI*Math.round(d/(2*Math.PI)));
     }
@@ -2759,7 +2774,7 @@
   }
   /** A new step or brand: every world takes its reading and the terrain rolls to it; nothing is re-laid. */
   function setPack(){
-    const pack = step==="uniqueness" ? verdictPack(subset) : step==="brand" ? (brandPresence.brands[subset] || {themes:{}}) : null;
+    const pack = step==="uniqueness" ? (FIT ? fitPack() : verdictPack(subset)) : step==="brand" ? (brandPresence.brands[subset] || {themes:{}}) : null;
     rollTerrain(()=>{ brandPack=pack; for(const w of builtWorlds()) applyPack(w, pack); });
     for(const p of panes) for(const L of p.labelNodes){ if(L.t.verdict) L.el.dataset.verdict=L.t.verdict; else delete L.el.dataset.verdict; }
     for(const B of bubbleNodes){ if(B.t.verdict) B.g.dataset.verdict=B.t.verdict; else delete B.g.dataset.verdict; }
@@ -2770,6 +2785,9 @@
     if(name!=="landscape" && !brandsReady) return;
     if(name===step || !loaded()) return;
     step=name;
+    // Uniqueness reads markets: both panes open into them. Leaving it, the bubbles go back to the landscape.
+    if(step==="uniqueness" && FIT) setLevels({A:"subthemes", B:"subthemes"});
+    else if(FIT && fitLayout!=="landscape") setFitLayout("landscape");
     if(step==="landscape") subset="industry";
     else if(subset==="industry") subset=firstBrand ?? "industry";
     renderStepChrome();
@@ -3093,6 +3111,474 @@
   }
   gl.enable(gl.DEPTH_TEST);
   let lastT=performance.now();
+  // ---------- fit (data/fit, optional): the Uniqueness step (&go&co, 3 Dec 2026) ----------
+  // fit.json (apps/ui/fit-layer.ts): each market's band (great, risky, bad or na), tier, rating (1 to 5), what wins it
+  // today (form, who pays) and its motivations; the brand's rating of each motivation (-2 to +2) with its word and why;
+  // its profile; each form's tier and band for a project, by who pays; example projects. Without it the step stays
+  // greyed out. The terrain never moves for it: its markets only take their band's colour. The bubbles take a layout:
+  // Landscape (as they are), Fit (rings by band), By motivation (a cluster each), Market shaping (a ring by band, a
+  // wedge by motivation, the brand's ratings as the centre shape) and Projects (the same hub, and a project to try).
+  // Layouts are drawn in "hub units" (the prototype's: a ring of 250 round the centre), screen-aligned, and scaled to
+  // the bubbles' own island, so the framing and zoom work as for the landscape.
+  let FIT=null;
+  let fitLayout="landscape";
+  let fitForm="";
+  const FIT_LAYOUTS=[["landscape","Landscape"],["fit","Fit"],["motivation","By motivation"],["shaping","Market shaping"],["projects","Projects"]];
+  const FIT_BANDS=["great","risky","bad"];
+  const BAND_NAME={great:"Great", risky:"Risky", bad:"Bad", na:"N/A"};
+  const FORM_LABEL={worn:"Worn product", "take-part":"Taking part", kit:"Kit and equipment", digital:"Digital product", "self-care":"Self-care service", consumable:"Consumable", clinical:"Clinical service", property:"Property", other:"Other"};
+  const PAYER_LABEL={c:"consumer", o:"employer or organisation", m:"mixed"};
+  const TIER_REASON={1:"what the brand makes today", 2:"one step from what it makes", 3:"adjacent to what it makes", 4:"far from what it makes"};
+  const RING={great:[46,95], risky:[108,180], bad:[192,248]};        // Fit: radius ranges per band, hub units
+  const HUB={great:[75,115], risky:[125,180], bad:[190,238]};        // Market shaping
+  const RATED={great:[3.5,5], risky:[2.5,3.5], bad:[1,2.5]};         // where a band's ratings fall (version 2)
+  const PROJECT_R={1:62, 2:100, 3:150, 4:214};                       // a project's radius on the hub, by its tier
+  const lowd=k=>(k*0.618034)%1;                                      // an even spread, the same every time
+
+  /** The word for a rating. A copy of packages/fit/src/shaping.mjs ratingWord (its test checks they agree). */
+  function ratingWord(r){
+    if(r == null) return "not set";
+    return r >= 1 ? "natural" : r <= -1 ? "off" : r > 0 ? "leans natural" : r < 0 ? "leans off" : "neutral";
+  }
+  /** A project's verdict: a copy of packages/fit/src/shaping.mjs projectVerdict (its test checks they agree). */
+  function projectVerdict(formBand, rating){
+    const out = (verdict, tag, moved) => ({ verdict, tag, moved });
+    const name = { great: "Great", risky: "Risky", bad: "Bad" };
+    if(rating == null) return out(formBand, name[formBand], false);
+    if(rating <= -2) return out("bad", formBand === "bad" ? "Bad · form and motivation" : "Bad · motivation", formBand !== "bad");
+    if(formBand === "great" && rating < 1) return out("risky", "Risky · motivation", true);
+    if(formBand === "bad" && rating >= 1) return out("risky", "Risky · motivation", true);
+    if(formBand === "risky") return out("risky", rating < 1 ? "Risky · form and motivation" : "Risky · form", false);
+    return out(formBand, name[formBand], false);
+  }
+
+  const isObj = x => x && typeof x==="object" && !Array.isArray(x);
+  async function loadFit(){
+    try{
+      const r=await fetch("data/fit",{cache:"no-store"});
+      const d = r.ok ? await r.json() : null;
+      FIT = isObj(d) && Array.isArray(d.motivations) && isObj(d.markets) && isObj(d.forms) ? d : null;
+    }catch(e){ FIT=null; }
+    syncFitTab();
+  }
+  /** Uniqueness opens once the map has the fit layer and a brand (the page greys it out until then). */
+  function syncFitTab(){
+    const tabEl=document.querySelector('.step-tabs .tab[data-step="uniqueness"]');
+    const on=!!FIT && brandsReady;
+    tabEl.disabled=!on; tabEl.setAttribute("aria-disabled", on?"false":"true");
+    tabEl.title = on ? "Uniqueness: where the brand fits, by what wins each market and why people buy there" : "Uniqueness: coming soon";
+    if(!on && step==="uniqueness") setStep("landscape");
+    renderFitBar();
+  }
+  const fitOf = t => FIT && t && t.level==="subthemes" ? FIT.markets[t.slug] || null : null;
+  const motivation = code => FIT?.motivations.find(m=>m.code===code) || null;
+  const fitActive = () => !!FIT && step==="uniqueness";
+  const fitShown = () => fitActive() && fitLayout!=="landscape" && paneB.visible && paneB.world?.level==="subthemes";
+
+  /** The Uniqueness step's reading: each market's band; an industry takes the band most of its markets have. */
+  function fitPack(){
+    const themes={};
+    const tally={};
+    for(const t of world("subthemes").items){
+      const f=FIT.markets[t.slug]; if(!f) continue;
+      themes[t.slug]={verdict:f.band, plays:[]};
+      if(f.band!=="na"){ const c=tally[t.parentSlug] ||= {great:0,risky:0,bad:0}; c[f.band]++; }
+    }
+    for(const [slug,c] of Object.entries(tally)) themes[slug]={verdict:FIT_BANDS.reduce((a,b)=>c[b]>c[a]?b:a), plays:[], split:c};
+    return {entityId:subset, themes, flat:true};
+  }
+
+  // ---------- where each market goes, in hub units (x right, y down, the centre at 0,0) ----------
+  function industryOrder(){
+    const order=new Map();
+    for(const t of world("subthemes").items) if(!order.has(t.parentSlug)) order.set(t.parentSlug, order.size);
+    return order;
+  }
+  /** How far out in its range a market sits: a higher rating sits further in, with a little spread for ties. */
+  const ringR=(range, f, k)=>{ const [lo,hi]=RATED[f.band]; const x=Math.max(0,Math.min(1,(hi-f.rating)/(hi-lo))); return range[0]+(range[1]-range[0])*Math.max(0,Math.min(1, 0.1+0.8*x+(lowd(k)-0.5)*0.2)); };
+  const polar=(deg, r)=>[r*Math.cos(deg*Math.PI/180), r*Math.sin(deg*Math.PI/180)];
+  const wedgeStep=()=>360/Math.max(1, FIT.motivations.length);   // one wedge per motivation, the first at the top
+  const wedgeAngle=i=>-90+wedgeStep()*i;
+  const CLUSTER_COLS=[-240,-75,90,255];
+  function clusterAt(code){
+    // the hub's order in rows of four, "not set" last (the prototype's grid), the rows spread over the same height
+    const order=[...FIT.motivations.map(m=>m.code), "U"], rows=Math.ceil(order.length/4);
+    const i=Math.max(0, order.indexOf(code)), row=Math.floor(i/4);
+    return [CLUSTER_COLS[i%4], rows>1 ? -190+340*row/(rows-1) : -20];
+  }
+  /** Every market's place for a layout, in hub units, or null to hide it. */
+  function fitPlaces(layout){
+    const items=paneB.world.items, places=new Map();
+    const ind=industryOrder(), bandIx=b=>FIT_BANDS.indexOf(b);
+    const live=items.map(t=>[t, FIT.markets[t.slug]]).filter(([,f])=>f && f.band!=="na");
+    const byIndustry=(a,b)=>bandIx(a[1].band)-bandIx(b[1].band) || (ind.get(a[0].parentSlug)??0)-(ind.get(b[0].parentSlug)??0) || a[0].slug.localeCompare(b[0].slug);
+    if(layout==="fit"){
+      for(const band of FIT_BANDS){
+        const list=live.filter(([,f])=>f.band===band).sort(byIndustry);
+        list.forEach(([t,f],k)=>places.set(t, polar(-90+(k+0.5)/list.length*360, ringR(RING[band], f, 3*k+1))));
+      }
+    } else if(layout==="motivation"){
+      const groups=new Map();
+      for(const pair of live){ const c=pair[1].primary || "U"; if(!groups.has(c)) groups.set(c, []); groups.get(c).push(pair); }
+      for(const [code,list] of groups){
+        const [cx,cy]=clusterAt(code);
+        list.sort(byIndustry).forEach(([t],j)=>{ const r=6.6*Math.sqrt(j+0.5), a=j*2.39996; places.set(t, [cx+r*Math.cos(a), cy+r*Math.sin(a)]); });
+      }
+    } else if(layout==="shaping" || layout==="projects"){
+      const codes=FIT.motivations.map(m=>m.code);
+      const seen={};
+      let unset=0;
+      for(const [t,f] of [...live].sort(byIndustry)){
+        const i=codes.indexOf(f.primary);
+        if(i<0){ places.set(t, [220+(unset%3)*10, 210+Math.floor(unset/3)*10]); unset++; continue; }
+        const key=f.primary+f.band, k=seen[key]=(seen[key]??-1)+1;
+        places.set(t, polar(wedgeAngle(i)+wedgeStep()*(0.83*lowd(2*k+1)-0.415), ringR(HUB[f.band], f, 5*k+2)));
+      }
+    }
+    return places;
+  }
+
+  // ---------- moving the bubbles: each market eases to its place; the landscape layout is its own bubble place ----------
+  let fitPlace=new Map();       // item -> [x, y] in hub units, for the layout shown
+  let fitMoving=false;
+  /** Hub units to world: screen-aligned on the bubbles pane, scaled so the hub's outer ring fills its island. */
+  const FIT_TOP=150;   // px at the pane's top that the step and layout bars cover
+  // how far each layout reaches from its centre, in hub units, and the room its names take beyond that, in px
+  const FIT_REACH={fit:{x:250, y:250, padX:16, padY:24}, motivation:{x:255, y:190, padX:80, padY:60},
+    shaping:{x:262, y:262, padX:150, padY:40}, projects:{x:262, y:262, padX:150, padY:40}};
+  /**
+   * Hub units to the bubbles pane: centred in what's visible of it (below the bars, left of the side panel), upright on
+   * screen whatever the camera's bearing, and as big as the layout and its names allow. The camera doesn't move while a
+   * layout shows (fitLocked), and the places follow this each frame, so nothing drifts.
+   */
+  function hubFrame(){
+    const p=paneB, o=project(p,[0,0,0]), ex=project(p,[1,0,0]), ez=project(p,[0,0,1]);
+    const a=ex[0]-o[0], b=ez[0]-o[0], d=ex[1]-o[1], e=ez[1]-o[1], det=a*e-b*d || 1;
+    // the world steps that show as one px right and one px down on screen (exact: the pane's own mapping)
+    const right=[e/det, -d/det], down=[-b/det, a/det];
+    const [rx,ry,rw,rh]=p.rect;
+    // project() answers in the pane's own px, so the centre is too: the pane's left edge is 0
+    const w = panelOpen ? Math.max(120, Math.min(rw, panel.getBoundingClientRect().left-rx)) : rw;
+    const c=[w/2, FIT_TOP+(rh-FIT_TOP)/2];
+    const R=FIT_REACH[fitLayout] || FIT_REACH.fit;
+    const px=Math.max(0.2, Math.min((w/2-R.padX)/R.x, ((rh-FIT_TOP)/2-R.padY)/R.y));   // px per hub unit
+    // the world point under the centre
+    const dx=c[0]-o[0], dy=c[1]-o[1], w0=[(e*dx-b*dy)/det, (-d*dx+a*dy)/det];
+    // a hub unit is px screen px: K world units, along screen-right and screen-down
+    return {c, w0, px, right:[right[0]*px, right[1]*px], down:[down[0]*px, down[1]*px], K:px*Math.hypot(right[0], right[1])};
+  }
+  /** A market's dot radius on a fit layout, in hub units: all the same (Split shows the evidence on the landscape beside it). */
+  const fitDotR = () => 5;
+  function setFitLayout(name){
+    if(!FIT_LAYOUTS.some(([k])=>k===name)) return;
+    fitLayout=name;
+    if(name!=="landscape" && paneB.world?.level!=="subthemes") setLevels({B:"subthemes"});
+    fitPlace = name==="landscape" ? new Map() : fitPlaces(name);
+    fitMoving=true;
+    if(name!=="landscape"){   // the bubbles' camera goes back to the start and stays there (fitLocked)
+      const c=paneB.cam; c.thetaTarget=DEFAULT_THETA; c.centerTarget=[0,0.4,0]; c.zoomTarget=defaultZoom(paneB);
+    }
+    if(name==="projects"){ if(!proj) resetProject(0); openProject(); }
+    else closeProject();
+    updateFitBar(); renderFitGuide(); renderProject();
+  }
+  /** A fit layout holds the bubbles pane's camera: no zoom, turn or pan there. */
+  const fitLocked = p => p===paneB && fitShown();
+  /** Each frame: ease every bubble toward its place. A bubble with none goes back to its landscape place. */
+  function stepFit(dt){
+    syncFitBar();
+    const on=fitShown();
+    bubblesEl.classList.toggle("fit-on", on);
+    paneB.labelsEl.classList.toggle("fit-on", on);
+    rangeLabelsEl.classList.toggle("fit-off", on && rangePane()===paneB);   // the industries' names belong to the landscape layout
+    fitGuideEl.style.display = on ? "" : "none";
+    projectEl.style.display = on && fitLayout==="projects" ? "" : "none";
+    if(panel.classList.contains("project") && !(fitShown() && fitLayout==="projects")) closeProject();
+    // Uniqueness has no Growth or base map; a fit layout has no level to pick and a camera that doesn't move (index.html)
+    app.classList.toggle("on-uniqueness", step==="uniqueness");
+    app.classList.toggle("fit-layout", on);
+    if((!fitMoving && !on) || !paneB.world) return;
+    const H=hubFrame(), k=reduceMotion || !fitMoving ? 1 : Math.min(1, dt*5);   // eased only while changing layout; after, they stay with the hub
+    let still=true;
+    for(const t of paneB.world.items){
+      const at=fitPlace.get(t);
+      const goal = at ? [H.w0[0]+at[0]*H.right[0]+at[1]*H.down[0], H.w0[1]+at[0]*H.right[1]+at[1]*H.down[1]] : [t.bx??t.x, t.bz??t.z];
+      const goalR = at ? fitDotR(t)*H.px/pxPerUnit(paneB) : bubbleR(t);   // drawn at fitDotR hub units on screen
+      if(t.fx==null){ t.fx=t.bx??t.x; t.fz=t.bz??t.z; t.fr=bubbleR(t); }
+      t.fx+=(goal[0]-t.fx)*k; t.fz+=(goal[1]-t.fz)*k; t.fr+=(goalR-t.fr)*k;
+      if(Math.abs(goal[0]-t.fx)+Math.abs(goal[1]-t.fz)+Math.abs(goalR-t.fr)>1e-3) still=false;
+    }
+    if(still){
+      fitMoving=false;
+      // back on the landscape: the bubbles are their own again
+      if(!fitPlace.size) for(const t of paneB.world.items){ t.fx=t.fz=t.fr=null; }
+    }
+  }
+  // ---------- the guide under the bubbles: rings, wedges, clusters and their labels, and the brand's shape ----------
+  const fitGuideEl=document.createElementNS(SVG_NS,"svg"); fitGuideEl.setAttribute("class","fit-guide"); fitGuideEl.setAttribute("aria-hidden","true");
+  const projectEl=document.createElementNS(SVG_NS,"svg"); projectEl.setAttribute("class","fit-guide fit-project"); projectEl.setAttribute("aria-hidden","true");
+  fitGuideEl.style.display=projectEl.style.display="none";
+  bubblesEl.before(fitGuideEl); bubblesEl.after(projectEl);
+  const fitGuideG=document.createElementNS(SVG_NS,"g"); fitGuideEl.appendChild(fitGuideG);
+  const projectG=document.createElementNS(SVG_NS,"g"); projectEl.appendChild(projectG);
+  const svg=(name, attrs={}, text)=>{ const e=document.createElementNS(SVG_NS,name); for(const [k,v] of Object.entries(attrs)) e.setAttribute(k,String(v)); if(text!=null) e.textContent=text; return e; };
+  const signed=r=>r==null ? "not set" : (r>0?"+":"")+r;
+  function renderFitGuide(){
+    fitGuideG.replaceChildren();
+    if(!FIT || fitLayout==="landscape") return;
+    const brand=brandName();
+    const count=pred=>Object.values(FIT.markets).filter(f=>f.band!=="na" && pred(f)).length;
+    if(fitLayout==="fit"){
+      for(const [band,r] of [["great",100],["risky",186],["bad",250]]){
+        fitGuideG.append(svg("circle",{cx:0,cy:0,r,class:"ring"}), svg("text",{x:0,y:-r,dy:"1.3em",class:"ring-lbl","data-band":band}, `${BAND_NAME[band]} · ${count(f=>f.band===band)}`));
+      }
+      return;
+    }
+    if(fitLayout==="motivation"){
+      const codes=[...FIT.motivations.map(m=>m.code), "U"];
+      for(const code of codes){
+        const n=count(f=>(f.primary||"U")===code); if(!n) continue;
+        const m=motivation(code), [cx,cy]=clusterAt(code), y=cy+6.6*Math.sqrt(n)+4;
+        const g=svg("g",{class:"cluster-lbl"});
+        g.append(svg("text",{x:cx,y,dy:"1em",class:"name"}, `${m ? m.name : "Not set"} · ${n}`));
+        g.append(svg("text",{x:cx,y,dy:"2.2em"}, FIT_BANDS.map(b=>`${count(f=>(f.primary||"U")===code && f.band===b)} ${BAND_NAME[b]}`).join(" · ")));
+        if(m) g.append(svg("text",{x:cx,y,dy:"3.4em"}, `${brand}: ${m.word} (${signed(m.rating)})`));
+        fitGuideG.appendChild(g);
+      }
+      return;
+    }
+    // Market shaping and Projects: the hub
+    for(const r of [120,185]) fitGuideG.appendChild(svg("circle",{cx:0,cy:0,r,class:"ring"}));
+    FIT.motivations.forEach((m,i)=>{
+      const a=wedgeAngle(i), [x0,y0]=polar(a-wedgeStep()/2,62), [x1,y1]=polar(a-wedgeStep()/2,242);
+      fitGuideG.appendChild(svg("line",{x1:x0,y1:y0,x2:x1,y2:y1,class:"wedge"}));
+      const [lx,ly]=polar(a,262), cos=Math.cos(a*Math.PI/180);
+      const anchor = Math.abs(cos)<0.2 ? "middle" : cos>0 ? "start" : "end";
+      const g=svg("g",{class:"wedge-lbl","text-anchor":anchor});
+      g.append(svg("text",{x:lx,y:ly,class:"name"}, `${m.name} · ${count(f=>f.primary===m.code)}`), svg("text",{x:lx,y:ly,dy:"1.2em"}, `${m.word} (${signed(m.rating)})`));
+      fitGuideG.appendChild(g);
+    });
+    const pts=FIT.motivations.map((m,i)=>polar(wedgeAngle(i), 14+50*(((m.rating??0)+2)/2.5)).map(v=>v.toFixed(1)).join(",")).join(" ");
+    fitGuideG.append(svg("polygon",{points:pts,class:"shape"}), svg("text",{x:0,y:0,dy:".35em",class:"centre"}, brand));
+    if(count(f=>!f.primary)) fitGuideG.appendChild(svg("text",{x:230,y:200,class:"unset"}, "Not set"));
+  }
+  /** Each frame: the guide and the project follow the bubbles pane's camera. */
+  function updateFitGuide(){
+    if(!fitShown()) return;
+    const H=hubFrame(), s=H.px, tr=`translate(${H.c[0].toFixed(1)},${H.c[1].toFixed(1)}) scale(${s.toFixed(4)})`;
+    for(const [el,g] of [[fitGuideEl,fitGuideG],[projectEl,projectG]]){
+      el.style.left=bubblesEl.style.left; el.style.width=bubblesEl.style.width;
+      g.setAttribute("transform", tr);
+      g.style.fontSize=(11/s).toFixed(2)+"px";   // names stay 11px on screen whatever the zoom
+    }
+  }
+
+  // ---------- Projects: an idea aimed at a market, and its verdict (computed here, never saved) ----------
+  let proj=null;   // {name, market, form, payer, built, example}
+  const fitCard=document.getElementById("pProject");
+  /** Projects: the side panel holds the project (it's what's selected there), until the layout or the step changes. */
+  function openProject(){
+    if(!FIT || !proj) return;
+    if(sel) select(null);
+    closeLibrary();
+    panel.classList.add("project","open"); panel.setAttribute("aria-hidden","false"); app.classList.add("panel-open"); panelOpen=true;
+    pType.textContent="Project";
+    renderFitCard();
+  }
+  function closeProject(){
+    if(!panel.classList.contains("project")) return;
+    panel.classList.remove("project");
+    if(!sel){ panel.classList.remove("open"); panel.setAttribute("aria-hidden","true"); app.classList.remove("panel-open"); panelOpen=false; }
+  }
+  const marketTitle=slug=>world("subthemes").bySlug.get(slug)?.name || slug;
+  function resetProject(i){
+    const e=FIT.examples[i];
+    const first=Object.keys(FIT.markets).find(s=>FIT.markets[s].band!=="na" && world("subthemes").bySlug.has(s));
+    proj = e ? {...e, example:i} : {name:"My project", market:first, form:"worn", payer:"c", built:"same", example:-1};
+  }
+  function projectReading(){
+    const m=FIT.markets[proj.market]; if(!m) return null;
+    const code = proj.built==="same" ? m.primary : proj.built;
+    const mot=motivation(code);
+    const form=FIT.forms[proj.form]?.[proj.payer]; if(!form) return null;
+    const v=projectVerdict(form.band, mot ? mot.rating : null);
+    return {m, code, mot, form, v};
+  }
+  function renderProject(opts){
+    projectG.replaceChildren();
+    renderFitCard(opts);
+    if(!FIT || fitLayout!=="projects" || !proj) return;
+    const R=projectReading(); if(!R) return;
+    const t=world("subthemes").bySlug.get(proj.market), at=t && fitPlaces("projects").get(t);
+    if(!at) return;
+    const codes=FIT.motivations.map(m=>m.code);
+    const from=Math.atan2(at[1],at[0])*180/Math.PI, i=codes.indexOf(R.code);
+    let to = R.code===R.m.primary || i<0 ? from : wedgeAngle(i);
+    const d=((to-from+540)%360)-180; to=from+d;
+    const r0=Math.hypot(at[0],at[1]), r1 = R.form.tier===R.m.tier ? r0 : PROJECT_R[R.form.tier];
+    const path=[]; for(let s=0;s<=14;s++){ const u=s/14; path.push(polar(from+d*u, r0+(r1-r0)*u)); }
+    const end=path[14], moved=Math.hypot(end[0]-at[0], end[1]-at[1])>6;
+    const dot = moved ? end : [at[0]+12, at[1]-12];
+    projectG.appendChild(svg("circle",{cx:at[0],cy:at[1],r:8,class:"aim"}));
+    if(moved) projectG.appendChild(svg("polyline",{points:path.map(p=>p.map(v=>v.toFixed(1)).join(",")).join(" "),class:"path"}));
+    if(R.v.moved) projectG.appendChild(svg("circle",{cx:dot[0],cy:dot[1],r:15,class:"moved"}));
+    projectG.append(svg("circle",{cx:dot[0],cy:dot[1],r:8,class:"dot","data-band":R.v.verdict}), svg("text",{x:dot[0]+13,y:dot[1]+4,class:"name"}, proj.name));
+  }
+  function renderFitCard({keepForm=false}={}){
+    if(!FIT || !proj){ fitCard.replaceChildren(); return; }
+    const el=(tag, cl, text)=>{ const e=document.createElement(tag); if(cl) e.className=cl; if(text!=null) e.textContent=text; return e; };
+    const field=(label, control)=>{ const l=el("label","fc-field"); l.append(el("span","fc-lbl",label), control); return l; };
+    const select=(options, value, on)=>{ const s=el("select"); for(const [v,t] of options){ const o=el("option",null,t); o.value=String(v); s.appendChild(o); } s.value=String(value); s.addEventListener("change",()=>on(s.value)); return s; };
+    // a change keeps the form (and the focus in it): only the verdict below is drawn again
+    const edit=change=>{ Object.assign(proj, change, {example:-1}); const ex=fitCard.querySelector(".fc-form select"); if(ex) ex.value="-1"; renderProject({keepForm:true}); };
+    const brand=brandName();
+    const keyed=(k, control)=>{ control.dataset.k=k; return control; };
+    if(!panel.classList.contains("project")){ fitCard.replaceChildren(); return; }   // the panel holds a market: leave its title alone
+    if(keepForm && fitCard.querySelector(".fc-form")) fitCard.querySelector(".fc-verdict")?.remove();   // typing a name keeps its box
+    else buildForm();
+    function buildForm(){
+    pName.textContent=proj.name; pSummary.textContent="Try an idea on the map: nothing is saved.";
+    const examples=select([...FIT.examples.map((e,i)=>[i,e.name]), [-1,"Your own"]], proj.example, v=>{ if(Number(v)>=0){ resetProject(Number(v)); setControls(); renderProject({keepForm:true}); } else proj.example=-1; });
+    const name=el("input"); name.dataset.k="name"; name.value=proj.name; name.addEventListener("input",()=>{ proj.name=name.value || "My project"; proj.example=-1; examples.value="-1"; pName.textContent=proj.name; renderProject({keepForm:true}); });
+    const live=Object.keys(FIT.markets).filter(s=>FIT.markets[s].band!=="na" && world("subthemes").bySlug.has(s)).sort((a,b)=>marketTitle(a).localeCompare(marketTitle(b)));
+    const titles={}; for(const s of live) titles[marketTitle(s)]=(titles[marketTitle(s)]||0)+1;
+    const label=s=>titles[marketTitle(s)]>1 ? `${marketTitle(s)} (${world("subthemes").bySlug.get(s)?.parentTitle})` : marketTitle(s);
+    const form=el("div","fc-form");
+    form.append(
+      field("Example", examples), field("Name", name),
+      field("Aimed at", keyed("market", select(live.map(s=>[s,label(s)]), proj.market, v=>edit({market:v})))),
+      field("What it is", keyed("form", select(Object.keys(FIT.forms).map(k=>[k,FORM_LABEL[k]||k]), proj.form, v=>edit({form:v})))),
+      field("Who pays", keyed("payer", select([["c","Consumer"],["o","Employer or organisation"]], proj.payer, v=>edit({payer:v})))),
+      field("Built for", keyed("built", select([["same","Same motivation as the market"], ...FIT.motivations.map(m=>[m.code,m.name])], proj.built, v=>edit({built:v})))),
+    );
+    fitCard.replaceChildren(form);
+    }
+    /** An example picked: the form's controls take its values, without being rebuilt. */
+    function setControls(){
+      const f=fitCard.querySelector(".fc-form"); if(!f) return;
+      for(const k of ["name","market","form","payer","built"]){ const c=f.querySelector(`[data-k="${k}"]`); if(c) c.value=proj[k]; }
+      pName.textContent=proj.name;
+    }
+    const R=projectReading(); if(!R) return;
+    const out=el("div","fc-verdict");
+    const chip=el("span","verdict-chip",R.v.tag); chip.style.background=`var(--v-${R.v.verdict})`;
+    out.append(chip);
+    out.append(el("p",null,`${proj.name}, a ${(FORM_LABEL[proj.form]||proj.form).toLowerCase()} (${PAYER_LABEL[proj.payer]}), is aimed at ${marketTitle(proj.market)}.`));
+    out.append(el("p",null,`What wins that market today is a ${(FORM_LABEL[R.m.form]||R.m.form).toLowerCase()} (tier ${R.m.tier}, ${BAND_NAME[R.m.band]}). The project is tier ${R.form.tier}: ${TIER_REASON[R.form.tier]}, so its form reads ${BAND_NAME[R.form.band]}.`));
+    out.append(el("p",null, R.mot ? `It's built for ${R.mot.name}: ${R.mot.word} for ${brand} (${signed(R.mot.rating)}).${R.mot.why ? " "+R.mot.why : ""}` : "What it's built for has no motivation set yet, so only the form counts."));
+    const tension = !R.mot || R.mot.rating==null ? null
+      : R.mot.rating<=-2 ? `The motivation rules it out: people buy here for something ${brand} isn't trusted for.`
+      : R.form.band==="great" && R.mot.rating<1 ? `Tension: the form fits ${brand}, but what it's built for is only a lean. Could it be built for a motivation ${brand} owns?`
+      : R.form.band==="bad" && R.mot.rating>=1 ? `Tension (reverse): what it's built for suits ${brand}, but the form is far from what it makes. Could the same job be done in a form closer to home?`
+      : null;
+    out.append(el("p", tension ? "fc-tension" : "fc-quiet", tension || "No tension flagged."));
+    const tbl=el("table","fc-table"), hdr=el("tr"); hdr.append(el("th",null,"If it were"), el("th",null,"Tier"), el("th",null,"Verdict"));
+    tbl.appendChild(hdr);
+    for(const k of Object.keys(FIT.forms)){
+      const f=FIT.forms[k][proj.payer], v=projectVerdict(f.band, R.mot ? R.mot.rating : null);
+      const tr=el("tr", k===proj.form ? "on" : null), dotEl=el("i"); dotEl.style.background=`var(--v-${v.verdict})`;
+      const td=el("td"); td.append(dotEl, document.createTextNode(v.tag));
+      tr.append(el("td",null,FORM_LABEL[k]||k), el("td",null,String(f.tier)), td); tbl.appendChild(tr);
+    }
+    out.append(el("div","fc-lbl","What would change this"), tbl);
+    fitCard.appendChild(out);
+  }
+
+  // ---------- the layout bar (Uniqueness, with the bubbles showing) ----------
+  const fitBar=document.querySelector(".fit-tabs");
+  function renderFitBar(){
+    fitBar.replaceChildren();
+    if(!FIT) return;
+    for(const [k,label] of FIT_LAYOUTS){
+      const b=document.createElement("button"); b.className="tab"; b.type="button"; b.setAttribute("role","tab"); b.dataset.layout=k;
+      b.setAttribute("aria-selected", k===fitLayout ? "true" : "false"); b.textContent=label;
+      b.addEventListener("click",()=>setFitLayout(k)); fitBar.appendChild(b);
+    }
+    const pick=document.createElement("select"); pick.className="fit-opt"; pick.setAttribute("aria-label","What wins the market"); pick.title="Highlight the markets won today by one kind of offer";
+    const counts={}; for(const f of Object.values(FIT.markets)) if(f.band!=="na") counts[f.form]=(counts[f.form]||0)+1;
+    for(const [v,t] of [["","What wins the market"], ...Object.keys(FORM_LABEL).filter(k=>counts[k]).map(k=>[k,`${FORM_LABEL[k]} · ${counts[k]}`])]){ const o=document.createElement("option"); o.value=v; o.textContent=t; pick.appendChild(o); }
+    pick.value=fitForm; pick.hidden = fitLayout==="landscape";
+    pick.addEventListener("change",()=>{ fitForm=pick.value; markFitForms(); });
+    fitBar.append(pick);
+    markFitForms();
+  }
+  /** A layout picked: the bar shows it, keeping its buttons (and the focus on the one pressed). */
+  function updateFitBar(){
+    if(!fitBar.children.length){ renderFitBar(); return; }
+    for(const b of fitBar.querySelectorAll("[data-layout]")) b.setAttribute("aria-selected", b.dataset.layout===fitLayout ? "true" : "false");
+    const pick=fitBar.querySelector(".fit-opt"); if(pick) pick.hidden = fitLayout==="landscape";
+    markFitForms();
+  }
+  /** The form highlight: bubbles of other forms fade. */
+  function markFitForms(){
+    for(const B of bubbleNodes){
+      const f=fitOf(B.t);
+      if(f) B.g.dataset.form=f.form; else delete B.g.dataset.form;
+      B.g.classList.toggle("fit-fade", !!fitForm && fitLayout!=="landscape" && (!f || f.form!==fitForm));
+    }
+  }
+  let fitBarShown=null;
+  function syncFitBar(){
+    const show=fitActive() && paneB.visible;
+    if(show!==fitBarShown){ fitBarShown=show; fitBar.hidden=!show; }
+  }
+  /**
+   * The panel's figures on the Uniqueness step: a market's fit, what wins it, why people buy there and the brand's
+   * rating of that; an industry's split of its markets' fits. They take the place of the landscape's figures.
+   */
+  function fitFigures(t){
+    const box=document.getElementById("pKpis"); box.className="figs"; box.replaceChildren();
+    const el=(tag, cl, text)=>{ const e=document.createElement(tag); if(cl) e.className=cl; if(text!=null) e.textContent=text; return e; };
+    const card=(label, ...kids)=>{ const c=el("div","fig-card"); c.append(el("div","fig-lbl",label), ...kids); box.append(c); return c; };
+    const f=fitOf(t);
+    if(!f){
+      const kids=world("subthemes").items.filter(m=>m.parentSlug===t.slug).map(m=>FIT.markets[m.slug]).filter(m=>m && m.band!=="na");
+      if(!kids.length){ card("Fit", el("div","fig-none","No fit for this yet.")); return; }
+      const bar=el("div","fit-split");
+      for(const b of FIT_BANDS){ const n=kids.filter(m=>m.band===b).length; if(!n) continue; const sp=el("span",null,`${n} ${BAND_NAME[b]}`); sp.style.flex=String(n); sp.style.background=`var(--v-${b})`; bar.appendChild(sp); }
+      card("Its markets' fit", bar, el("div","fig-note","Open its markets to see each one's fit, and why."));
+      return;
+    }
+    if(f.band==="na"){ card("Fit", el("b","fig-big","N/A"), el("div","fig-note","Outside what the fit looks at.")); return; }
+    // the fit: its band, the rating behind it on the 1 to 5 scale with the bands' edges, and the tier it comes from
+    // the band in ink beside a swatch of its colour: amber text on a light panel is too faint to read
+    const band=el("b","fig-big fit-band"), sw=el("i"); sw.style.background=`var(--v-${f.band})`; band.append(sw, `${BAND_NAME[f.band]} fit`);
+    const score=el("div","fit-score"), at=v=>`${((v-1)/4*100).toFixed(1)}%`;
+    for(const [b,from,to] of [["bad",1,2.5],["risky",2.5,3.5],["great",3.5,5]]){ const z=el("i","fit-zone"); z.style.left=at(from); z.style.width=`calc(${at(to)} - ${at(from)})`; z.style.background=`var(--v-${b})`; score.append(z); }
+    const mark=el("b","fit-mark"); mark.style.left=at(Math.min(5,Math.max(1,f.rating))); score.append(mark);
+    const scale=el("div","fit-scale"); scale.append(el("span",null,"1"), el("span",null,"Risky 2.5"), el("span",null,"Great 3.5"), el("span",null,"5"));
+    const tiers=el("div","fit-tiers"); for(let i=1;i<=4;i++){ const s=el("span", i===f.tier ? "on" : null, String(i)); if(i===f.tier) s.style.background=`var(--v-${f.band})`; tiers.append(s); }
+    card("Fit", band, el("div","fit-num",`${f.rating.toFixed(2)} of 5`), score, scale,
+      el("div","fig-lbl fit-sub","Product tier"), tiers, el("div","fig-note",`Tier ${f.tier} of 4: ${TIER_REASON[f.tier]}`));
+    card("What wins it today", el("b","fig-big fit-word",FORM_LABEL[f.form]||f.form), el("div","fig-note",`Paid for by ${PAYER_LABEL[f.payer]}`));
+    // why people buy: each motivation with the brand's rating, -2 to +2, as a bar either side of neutral
+    const why=el("ul","fit-motives");
+    for(const [i,code] of [f.primary, ...f.secondary].entries()){
+      const m=motivation(code); if(!m) continue;
+      const li=el("li", i===0 && f.primary ? "main" : null), head=el("div","fit-m-head");
+      head.append(el("span","fit-m-name",m.name), el("span","fit-m-word",`${m.word} (${signed(m.rating)})`));
+      const bar=el("div","fit-rate");
+      if(m.rating!=null && m.rating!==0){ const fill=el("i"); const w=Math.abs(m.rating)/2*50; fill.style.width=`${w}%`; fill.style.left= m.rating>0 ? "50%" : `${50-w}%`; fill.style.background= m.rating>0 ? "var(--v-great)" : "var(--v-bad)"; bar.append(fill); }
+      li.append(head, bar); why.append(li);
+    }
+    card("Why people buy", why.children.length ? why : el("div","fig-none","Not set yet."),
+      ...(why.children.length ? [el("div","fig-note",`Main reason first. Each bar is how natural it is for ${brandName()}, from −2 to +2.`)] : []));
+    const m=motivation(f.primary);
+    if(m && m.why) card(`${brandName()} for ${m.name}`, el("div","fig-names",m.why));
+    // the brand's profile: its fixed picture, each axis from -1 to +1 (the motivation ratings above are set directly, not from it)
+    if(FIT.profile?.length){
+      const rows=el("ul","fit-profile");
+      for(const {axis,value} of FIT.profile){
+        const li=el("li"), bar=el("div","fit-rate"), fill=el("i"), w=Math.abs(value)*50;
+        fill.style.width=`${w}%`; fill.style.left= value>=0 ? "50%" : `${50-w}%`; fill.style.background="var(--v-great)"; bar.append(fill);
+        li.append(el("span","fit-p-axis",axis), bar, el("span","fit-p-val",(value>0?"+":value<0?"−":"")+Math.abs(value).toFixed(2)));
+        rows.append(li);
+      }
+      card(`${brandName()} profile`, rows, el("div","fig-note","From −1 to +1: the brand's fixed picture. The motivation ratings above are set directly, not calculated from it."));
+    }
+    if(t.perf){ const c=card("Growth a year"); c.title="Growth a year, 2019–24"; const b=el("b","fig-big",t.perf.r.toFixed(1)+"%"); c.append(b, growthBar(t.perf)); fitFigure(b); fitRanges(box); }
+  }
+
   function frame(){
     const now=performance.now(), dt=Math.min(0.05,(now-lastT)/1000); lastT=now;
     if(stepRoll(now) || stepField(dt)) rebuildArcs();
@@ -3100,6 +3586,7 @@
     if(spin && !reduceMotion) paneA.cam.theta+=0.0016;
     const introNow=introFrame(now);
     stepViewFx(now);
+    stepFit(dt);
     panelT += ((panelOpen?1:0)-panelT)*0.12;
     layoutPanes();
     const dpr=canvas.width/Math.max(1,canvas.clientWidth), H=canvas.clientHeight;
@@ -3114,7 +3601,7 @@
       gl.viewport(vx,vy,vw,vh); gl.scissor(vx,vy,vw,vh);
       const flat=p.mode==="2d";
       // mid hand-over the bubbles pane draws no floor of its own: the terrain, flattening beneath, is its floor
-      const handing = !!viewFx && p===paneB;
+      const handing = (!!viewFx && p===paneB) || (p===paneB && fitShown());   // a fit layout has no floor: its places aren't the terrain's
       if(!handing){
         const tf = p===paneA ? terrainFx() : {sweep:0, collapse:1, undraw:1, arcs:1};
         gl.useProgram(prog);
@@ -3175,6 +3662,7 @@
       updateDocHub(p);
     }
     gl.disable(gl.SCISSOR_TEST);
+    updateFitGuide();
     updateCompass();
     requestAnimationFrame(frame);
   }
@@ -3199,7 +3687,7 @@
     await booted.catch(()=>{});
     const [bundle, docs]=await Promise.all(["data/bundle","data/docs"].map(u=>fetch(u,{cache:"no-store"}).then(r=>r.ok?r.json():null).catch(()=>null)));
     if(n!==refreshSeq || !bundle || !loaded()) return;           // only the latest answer counts
-    const sim = await loadSimilarity(bundle); await Promise.all([loadGrowth(), loadPresence()]);   // the optional layers too
+    const sim = await loadSimilarity(bundle); await Promise.all([loadGrowth(), loadPresence(), loadFit()]);   // the optional layers too
     if(n!==refreshSeq) return;
     SIM = sim;
     fullData={bundle, docs:cleanSummaries(docs)};
